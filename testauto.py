@@ -9,10 +9,14 @@ import requests
 import urllib.parse
 import subprocess
 import base64
-import win32gui
-import win32process
-import win32api
-import win32con
+try:
+    import win32gui
+    import win32process
+    import win32api
+    import win32con
+    WIN32_AVAILABLE = True
+except ImportError:
+    WIN32_AVAILABLE = False
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGroupBox,
     QTextEdit, QPushButton, QLabel, QSlider, QColorDialog, QSpinBox,
@@ -64,6 +68,12 @@ try:
 except Exception:
     SMTC_AVAILABLE = False
 
+try:
+    from cloudmusic_detector import CloudMusic
+    NETEASE_DETECTOR_AVAILABLE = True
+except Exception:
+    NETEASE_DETECTOR_AVAILABLE = False
+
 
 def smtc_read_once():
     """读取一次系统媒体(SMTC)当前会话，返回 dict 或 None。"""
@@ -99,19 +109,34 @@ def smtc_read_once():
         return None
 
 
-class SmtcMonitor(QThread):
-    """后台轮询 SMTC：检测切歌并同步播放状态。"""
+class MediaSessionWorker(QThread):
+    """统一播放状态监听：网易云 cloudmusic.elog 优先，其次 SMTC。用于切歌检测与进度同步。"""
     song_changed = pyqtSignal(object)
     state_updated = pyqtSignal(object)
-    POLL_INTERVAL = 1.0
+    POLL_INTERVAL = 0.5
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._running = True
         self._last_key = None
+        self._cm = None
+        self._last_smtc_pos = -1
+        self._smtc_stall = 0
+        if NETEASE_DETECTOR_AVAILABLE:
+            try:
+                self._cm = CloudMusic(poll_interval=0.3)
+                self._cm.start()
+            except Exception as e:
+                print(f"网易云日志检测启动失败: {e}")
+                self._cm = None
 
     def stop(self):
         self._running = False
+        if self._cm is not None:
+            try:
+                self._cm.stop()
+            except Exception:
+                pass
         self.wait(3000)
 
     def run(self):
@@ -121,26 +146,12 @@ class SmtcMonitor(QThread):
                 init_apartment(ApartmentType.MTA)
             except Exception:
                 pass
-        stall = 0
-        last_pos = -1
         while self._running:
-            media = smtc_read_once()
+            media = self._build_snapshot()
             if self._running and media:
-                key = (media["title"], media["artist"], media["album"])
-                playing = media["playing"]
-                pos = media["position_ms"]
-                dur = media["duration_ms"]
-                # 播放中位置一直不前进（如恒为 0）或完全没有时间轴信息 → 时间轴不可靠
-                if playing and pos == last_pos:
-                    stall += 1
-                else:
-                    stall = 0
-                last_pos = pos
-                media["timeline_ok"] = not ((pos == 0 and dur == 0) or (playing and stall >= 2 and pos == 0))
+                key = self._make_key(media)
                 if key != self._last_key:
                     self._last_key = key
-                    stall = 0
-                    last_pos = -1
                     self.song_changed.emit(media)
                 else:
                     self.state_updated.emit(media)
@@ -150,6 +161,107 @@ class SmtcMonitor(QThread):
                 if not self._running:
                     break
                 time.sleep(0.1)
+
+    @staticmethod
+    def _make_key(media):
+        sid = media.get("song_id") or 0
+        if sid and sid > 0:
+            return f"id:{sid}"
+        return f"t:{media.get('title', '')}|{media.get('artist', '')}"
+
+    def _build_snapshot(self):
+        # 1) 网易云 cloudmusic.elog：真实 songId/进度/播放状态（最高优先级）
+        if self._cm is not None:
+            try:
+                st = self._cm.state
+                t = st.track
+                if st.has_track and t.id and t.id > 0:
+                    return {
+                        "title": (t.name or "").strip(),
+                        "artist": (t.artist_str or "").strip(),
+                        "album": (t.album or "").strip(),
+                        "song_id": int(t.id),
+                        "position_ms": max(0, st.position_ms),
+                        "duration_ms": max(0, int(t.duration * 1000)),
+                        "playing": st.is_playing,
+                        "paused": st.is_paused,
+                        "position_source": "cloudmusicElog",
+                        "timeline_ok": True,
+                    }
+            except Exception as e:
+                print(f"网易云状态读取失败: {e}")
+        # 2) SMTC 兜底：标题/歌手/播放状态，timeline 可信时才用位置
+        if SMTC_AVAILABLE:
+            try:
+                sm = smtc_read_once()
+            except Exception:
+                sm = None
+            if sm and sm.get("title"):
+                playing = sm.get("playing", False)
+                pos = sm.get("position_ms", 0)
+                dur = sm.get("duration_ms", 0)
+                if playing and pos == self._last_smtc_pos:
+                    self._smtc_stall += 1
+                else:
+                    self._smtc_stall = 0
+                self._last_smtc_pos = pos
+                timeline_ok = not ((pos == 0 and dur == 0) or (playing and self._smtc_stall >= 2 and pos == 0))
+                return {
+                    "title": sm["title"],
+                    "artist": sm.get("artist", ""),
+                    "album": sm.get("album", ""),
+                    "song_id": 0,
+                    "position_ms": pos if timeline_ok else 0,
+                    "duration_ms": dur if timeline_ok else 0,
+                    "playing": playing,
+                    "paused": sm.get("paused", False),
+                    "position_source": "smtc",
+                    "timeline_ok": timeline_ok,
+                }
+        return None
+
+
+class LyricFetchWorker(QThread):
+    """后台获取歌词（songId 优先，失败走搜索兜底）。"""
+    finished_ok = pyqtSignal(object)
+    finished_fail = pyqtSignal(object)
+
+    def __init__(self, context, parent=None):
+        super().__init__(parent)
+        self.context = context
+
+    def run(self):
+        ctx = self.context
+        result = None
+        try:
+            if ctx.get("song_id") and ctx["song_id"] > 0 and ctx.get("source") == "网易云":
+                result = LyricSearchEngine.search_netease_by_id(
+                    ctx["song_id"], ctx.get("mode", LRC_MODE_ORIGINAL))
+                if result.get("ok"):
+                    result["context"] = ctx
+                    self.finished_ok.emit(result)
+                    return
+            # 无 songId 或 songId 失败 → 标题搜索兜底
+            result = LyricSearchEngine.search_full(
+                ctx.get("title", ""), ctx.get("artist", ""),
+                ctx.get("source", "网易云"), ctx.get("mode", LRC_MODE_ORIGINAL))
+            result["context"] = ctx
+            if result.get("ok"):
+                self.finished_ok.emit(result)
+            else:
+                self.finished_fail.emit(result)
+        except Exception as e:
+            if result is None:
+                result = {"ok": False, "error": repr(e)}
+            result["context"] = ctx
+            self.finished_fail.emit(result)
+
+
+# ==================== 歌词显示模式（原文/翻译/双语） ====================
+LRC_MODE_ORIGINAL = "original"
+LRC_MODE_TRANSLATION = "translation"
+LRC_MODE_BILINGUAL = "bilingual"
+LRC_MODE_TRANSLATION_IF_AVAILABLE = "auto"
 
 # ==================== 歌词搜索引擎 ====================
 class LyricSearchEngine:
@@ -178,6 +290,168 @@ class LyricSearchEngine:
             return None, None, 0
         except:
             return None, None, 0
+
+    @staticmethod
+    def _netease_lyric_cache_path(song_id):
+        try:
+            base = os.path.join(os.environ.get("LOCALAPPDATA", ""), "NetEase", "CloudMusic", "webdata", "lyric")
+            return os.path.join(base, str(song_id))
+        except Exception:
+            return None
+
+    @staticmethod
+    def _read_netease_cache(song_id):
+        try:
+            p = LyricSearchEngine._netease_lyric_cache_path(song_id)
+            if not p or not os.path.exists(p):
+                return None
+            with open(p, "r", encoding="utf-8", errors="replace") as f:
+                return json.load(f) or None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _looks_like_no_lyrics(text):
+        if not text or not text.strip():
+            return True
+        t = text.strip().lower()
+        if len(t) < 40 and "[" not in t:
+            for kw in ("纯音乐", "暂无歌词", "暂无填词", "无歌词", "没有歌词", "敬请欣赏",
+                       "instrumental", "no lyric", "no lyrics"):
+                if kw in t:
+                    return True
+        return False
+
+    @staticmethod
+    def search_netease_full(song_name, artist=""):
+        """按歌名/歌手搜索网易云，返回 (lrc, tlyric, duration, song_id, title, artist)。"""
+        try:
+            keyword = f"{song_name} {artist}".strip()
+            url = f"http://music.163.com/api/search/get?s={urllib.parse.quote(keyword)}&type=1&limit=5"
+            resp = requests.get(url, headers=LyricSearchEngine.HEADERS, timeout=5)
+            data = resp.json()
+            songs = data.get('result', {}).get('songs', [])
+            if not songs:
+                return None, None, 0, 0, "", ""
+            song = None
+            for cand in songs:
+                c_artists = ",".join(a.get('name', '') for a in cand.get('artists', []))
+                if artist and artist in c_artists:
+                    song = cand
+                    break
+            if song is None:
+                song = songs[0]
+            song_id = song['id']
+            duration = song.get('duration', 0)
+            title = song.get('name', song_name)
+            artist_m = ",".join(a.get('name', '') for a in song.get('artists', []))
+            lyric_url = f"http://music.163.com/api/song/lyric?id={song_id}&lv=1&kv=1&tv=-1"
+            lrc_resp = requests.get(lyric_url, headers=LyricSearchEngine.HEADERS, timeout=5)
+            lrc_data = lrc_resp.json()
+            lrc = (lrc_data.get('lrc') or {}).get('lyric', '') or ''
+            tlyric = (lrc_data.get('tlyric') or {}).get('lyric', '') or ''
+            return lrc, tlyric, duration, song_id, title, artist_m
+        except Exception:
+            return None, None, 0, 0, "", ""
+
+    @staticmethod
+    def search_netease_by_id(song_id, mode=LRC_MODE_ORIGINAL):
+        """按真实 songId 获取歌词：本地缓存 -> songId API。返回结构化结果 dict。"""
+        result = {"ok": False, "lrc": "", "tlyric": "", "text": "", "duration": 0,
+                  "song_id": song_id, "matched_title": "", "matched_artist": "",
+                  "lyric_source": "", "error": ""}
+        try:
+            song_id = int(song_id)
+        except Exception:
+            song_id = 0
+        if song_id <= 0:
+            result["error"] = "无 songId"
+            return result
+        result["song_id"] = song_id
+        try:
+            cache = LyricSearchEngine._read_netease_cache(song_id)
+            if cache:
+                if cache.get("nolyric") or cache.get("pureMusic") or cache.get("uncollected"):
+                    result["error"] = "纯音乐或暂无歌词"
+                    return result
+                def _extract(part):
+                    if isinstance(part, dict):
+                        return part.get("lyric", "") or ""
+                    return part or ""
+                result["lrc"] = _extract(cache.get("lrc"))
+                result["tlyric"] = _extract(cache.get("tlyric"))
+                if result["lrc"] or result["tlyric"]:
+                    result["lyric_source"] = "neteaseCache"
+        except Exception:
+            pass
+        if not result["lrc"] and not result["tlyric"]:
+            for url in (
+                f"http://music.163.com/api/song/lyric?id={song_id}&lv=1&kv=1&tv=-1",
+                f"https://music.163.com/api/song/lyric?id={song_id}&lv=-1&kv=1&tv=-1",
+                f"https://music.163.com/api/song/lyric?os=pc&id={song_id}&lv=-1&tv=-1",
+            ):
+                try:
+                    resp = requests.get(url, headers=LyricSearchEngine.HEADERS, timeout=5)
+                    data = resp.json()
+                    if data.get("nolyric") or data.get("uncollected"):
+                        result["error"] = "纯音乐或暂无歌词"
+                        return result
+                    result["lrc"] = (data.get("lrc") or {}).get("lyric", "") or ""
+                    result["tlyric"] = (data.get("tlyric") or {}).get("lyric", "") or ""
+                    if result["lrc"] or result["tlyric"]:
+                        result["lyric_source"] = "neteaseSongIdApi"
+                        break
+                except Exception:
+                    continue
+        if not result["lrc"] and not result["tlyric"]:
+            result["error"] = "未找到歌词"
+            return result
+        if LyricSearchEngine._looks_like_no_lyrics(result["lrc"]):
+            result["error"] = "纯音乐或暂无歌词"
+            return result
+        result["text"] = build_display_lrc(result["lrc"], result["tlyric"], mode)
+        entries = parse_lrc(result["text"])
+        if entries:
+            result["duration"] = entries[-1][0] + 5000
+        result["ok"] = True
+        return result
+
+    @staticmethod
+    def search_full(song_name, artist="", source="网易云", mode=LRC_MODE_ORIGINAL):
+        """结构化搜索（各歌词源），返回 {ok, lrc, tlyric, text, duration, song_id, lyric_source, error}。"""
+        result = {"ok": False, "lrc": "", "tlyric": "", "text": "", "duration": 0,
+                  "song_id": 0, "matched_title": song_name, "matched_artist": artist,
+                  "lyric_source": "", "error": ""}
+        try:
+            if source == "网易云":
+                lrc, tlyric, duration, song_id, title, artist_m = LyricSearchEngine.search_netease_full(song_name, artist)
+                result.update(lrc=lrc or "", tlyric=tlyric or "", duration=duration or 0,
+                              song_id=song_id or 0, matched_title=title or song_name,
+                              matched_artist=artist_m or artist)
+                if result["lrc"] or result["tlyric"]:
+                    result["lyric_source"] = "neteaseSearch"
+            elif source == "QQ音乐":
+                lrc, tlyric, duration = LyricSearchEngine.search_qq(song_name, artist)
+                result.update(lrc=lrc or "", tlyric=tlyric or "", duration=duration or 0)
+                if result["lrc"] or result["tlyric"]:
+                    result["lyric_source"] = "qqSearch"
+            elif source == "酷狗":
+                lrc, tlyric, duration = LyricSearchEngine.search_kugou(song_name, artist)
+                result.update(lrc=lrc or "", tlyric=tlyric or "", duration=duration or 0)
+                if result["lrc"] or result["tlyric"]:
+                    result["lyric_source"] = "kugouSearch"
+        except Exception as e:
+            result["error"] = repr(e)
+        if result["lrc"] or result["tlyric"]:
+            result["text"] = build_display_lrc(result["lrc"], result["tlyric"], mode)
+            if not result["duration"]:
+                entries = parse_lrc(result["text"])
+                if entries:
+                    result["duration"] = entries[-1][0] + 5000
+            result["ok"] = True
+        else:
+            result["error"] = result["error"] or "未找到歌词"
+        return result
 
     @staticmethod
     def search_qq(song_name, artist=""):
@@ -263,6 +537,8 @@ class LyricFetcher:
 
     @staticmethod
     def get_song_from_title(pid, player_name=None, players=None):
+        if not WIN32_AVAILABLE:
+            return None, None
         if players is None:
             players = DEFAULT_PLAYERS
         pattern_str = r'^(.+?)\s*-\s*(.+)$'
@@ -332,12 +608,19 @@ class LyricFetcher:
                 panel.status.setText("状态：已取消")
                 return
         source = panel.source_combo.currentText()
-        trans_only = panel.trans_check.isChecked()
+        mode = panel.lyric_mode_combo.currentData() if hasattr(panel, 'lyric_mode_combo') else LRC_MODE_ORIGINAL
         panel.status.setText(f"状态：从{source}搜索「{song}」...")
         QApplication.processEvents()
-        lyric, duration = LyricSearchEngine.search(song, artist, source, trans_only)
-        if lyric:
-            panel.text_input.setPlainText(lyric)
+        if source == "网易云" and smtc_media and smtc_media.get("song_id"):
+            result = LyricSearchEngine.search_netease_by_id(smtc_media["song_id"], mode)
+            if not result.get("ok"):
+                result = LyricSearchEngine.search_full(song, artist, source, mode)
+        else:
+            result = LyricSearchEngine.search_full(song, artist, source, mode)
+        if result.get("ok"):
+            text = result.get("text") or ""
+            duration = result.get("duration") or 0
+            panel.text_input.setPlainText(text)
             panel.lyric_window.song_duration = (smtc_media["duration_ms"] if smtc_media and smtc_media["duration_ms"] else duration)
             panel.status.setText(f"状态：已获取「{song}」的歌词 ")
             if panel.auto_switch_check.isChecked() or (smtc_media and panel.smtc_sync_check.isChecked()):
@@ -346,6 +629,8 @@ class LyricFetcher:
                     panel.lyric_window.sync_position(
                         smtc_media["position_ms"], smtc_media["playing"],
                         smtc_media["duration_ms"], smtc_media.get("timeline_ok", True))
+        else:
+            panel.status.setText(f"状态：未找到「{song}」的歌词（{result.get('error', '')}）")
 
 # ==================== 默认预设 ====================
 DEFAULT_PRESETS = {
@@ -381,6 +666,7 @@ def save_all_config(panel, presets, players):
             'loop': panel.loop_check.isChecked(),
             'trans_only': panel.trans_check.isChecked(),
             'mode': panel.mode_combo.currentData(),
+            'lyric_mode': panel.lyric_mode_combo.currentData() if hasattr(panel, 'lyric_mode_combo') else LRC_MODE_ORIGINAL,
             'font_family': panel.font_combo.currentFont().family(),
             'font_size': panel.font_size.value(),
             'stroke_width': panel.stroke_spin.value(),
@@ -429,6 +715,46 @@ def parse_lrc(lrc_text):
                 result.append((int((m*60+s)*1000), text))
     result.sort(key=lambda x: x[0])
     return result
+
+# ==================== LRC 解析与合并 ====================
+def parse_lrc_entries(text):
+    """把 LRC 文本解析为 {时间戳ms: 文本}。"""
+    result = {}
+    pattern = re.compile(r'\[(\d+):(\d+(?:\.\d+)?)\](.*)')
+    for line in (text or "").splitlines():
+        match = pattern.match(line.strip())
+        if match:
+            ms = int(int(match.group(1)) * 60 * 1000 + float(match.group(2)) * 1000)
+            t = match.group(3).strip()
+            if t:
+                result[ms] = t
+    return result
+
+
+def build_display_lrc(lrc, tlyric, mode=LRC_MODE_ORIGINAL):
+    """按时间戳合并原文/翻译，生成最终 LRC 文本（双语模式一行两行，用换行分隔）。"""
+    orig = parse_lrc_entries(lrc or "")
+    trans = parse_lrc_entries(tlyric or "")
+    if not orig and not trans:
+        return lrc or tlyric or ""
+    if mode == LRC_MODE_BILINGUAL:
+        merged = {}
+        for ms in sorted(set(orig) | set(trans)):
+            o = orig.get(ms, "")
+            t = trans.get(ms, "")
+            if o and t:
+                merged[ms] = o + "\n" + t
+            else:
+                merged[ms] = o or t
+    elif mode == LRC_MODE_TRANSLATION or mode == LRC_MODE_TRANSLATION_IF_AVAILABLE:
+        merged = {ms: (trans.get(ms) or orig.get(ms)) for ms in sorted(set(orig) | set(trans))}
+    else:  # original
+        merged = {ms: (orig.get(ms) or trans.get(ms)) for ms in sorted(set(orig) | set(trans))}
+    out = []
+    for ms, txt in sorted(merged.items()):
+        m, s = divmod(ms // 1000, 60)
+        out.append(f"[{m:02d}:{s:05.2f}]{txt}")
+    return "\n".join(out)
 
 # ==================== 上一句残留 ====================
 class FadingLine:
@@ -485,11 +811,17 @@ class FadingLine:
         text_c = QColor(self.color)
         text_c.setAlpha(self.alpha)
 
-        cursor = 0
+        cursor_x = 0
+        cursor_y = 0
+        line_step = th + 8
         for ch in self.text:
+            if ch == '\n':
+                cursor_x = 0
+                cursor_y += line_step
+                continue
             cw = fm.horizontalAdvance(ch)
-            ox = cursor * math.cos(angle_rad)
-            oy = cursor * math.sin(angle_rad)
+            ox = cursor_x * math.cos(angle_rad) - cursor_y * math.sin(angle_rad)
+            oy = cursor_x * math.sin(angle_rad) + cursor_y * math.cos(angle_rad)
 
             # 发光
             if self.glow:
@@ -529,18 +861,115 @@ class FadingLine:
                 painter.setPen(pen)
                 painter.setBrush(fill_c)
                 painter.drawPath(path)
-            cursor += cw + self.spacing
+            cursor_x += cw + self.spacing
         painter.restore()
+
+# ==================== 透明悬浮窗辅助（Windows 阴影处理） ====================
+OVERLAY_EDGE_GUARD_PX = 2
+SEEK_THRESHOLD_MS = 1500  # 外部进度与上次位置相差超过该值才视为真正的拖动(seek)
+
+
+def overlay_work_area():
+    """返回悬浮窗覆盖的工作区（排除任务栏），并保留少量边缘缓冲。"""
+    screen = QApplication.primaryScreen()
+    if screen is None:
+        return None
+    rect = screen.availableGeometry()
+    if rect.isNull():
+        rect = screen.geometry()
+    guard = OVERLAY_EDGE_GUARD_PX
+    if guard > 0 and rect.width() > guard * 2 and rect.height() > guard * 2:
+        rect = rect.adjusted(guard, guard, -guard, -guard)
+    return rect
+
+
+def disable_windows_dwm_shadow(widget):
+    """Windows 原生样式刷新：移除普通窗口样式、加分层/穿透/工具窗样式、关掉 DWM 非客户区投影。"""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        hwnd = int(widget.winId())
+        user32 = ctypes.windll.user32
+        user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+        user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+        user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+        # 普通窗口样式（移除）：WS_CAPTION / WS_THICKFRAME / WS_SYSMENU / WS_MINIMIZEBOX / WS_MAXIMIZEBOX
+        WS_CAPTION = 0x00C00000
+        WS_THICKFRAME = 0x00040000
+        WS_SYSMENU = 0x00080000
+        WS_MINIMIZEBOX = 0x00020000
+        WS_MAXIMIZEBOX = 0x00010000
+        # 扩展样式（添加）：WS_EX_LAYERED / WS_EX_TRANSPARENT / WS_EX_TOOLWINDOW / WS_EX_NOACTIVATE
+        WS_EX_LAYERED = 0x00080000
+        WS_EX_TRANSPARENT = 0x00000020
+        WS_EX_TOOLWINDOW = 0x00000080
+        WS_EX_NOACTIVATE = 0x08000000
+        GWL_STYLE = -16
+        GWL_EXSTYLE = -20
+        style = user32.GetWindowLongPtrW(wintypes.HWND(hwnd), GWL_STYLE)
+        exstyle = user32.GetWindowLongPtrW(wintypes.HWND(hwnd), GWL_EXSTYLE)
+        style &= ~(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)
+        exstyle |= WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+        user32.SetWindowLongPtrW(wintypes.HWND(hwnd), GWL_STYLE, style)
+        user32.SetWindowLongPtrW(wintypes.HWND(hwnd), GWL_EXSTYLE, exstyle)
+        # DWM：关闭非客户区渲染/投影，并把边框/标题/文字颜色设为透明
+        dwmapi = ctypes.windll.dwmapi
+        DWMWA_NCRENDERING_POLICY = 2
+        DWMNCRP_DISABLED = 1
+        DWMWA_BORDER_COLOR = 34
+        DWMWA_CAPTION_COLOR = 35
+        DWMWA_TEXT_COLOR = 36
+        DWMWA_COLOR_NONE = 0xFFFFFFFE
+        policy = ctypes.c_int(DWMNCRP_DISABLED)
+        dwmapi.DwmSetWindowAttribute(ctypes.c_void_p(hwnd), DWMWA_NCRENDERING_POLICY,
+                                     ctypes.byref(policy), ctypes.sizeof(policy))
+        for attr in (DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR):
+            color = ctypes.c_uint(DWMWA_COLOR_NONE)
+            dwmapi.DwmSetWindowAttribute(ctypes.c_void_p(hwnd), attr,
+                                         ctypes.byref(color), ctypes.sizeof(color))
+        # 让新样式立即生效（不移动/不改变尺寸/不改变 Z 序/不激活）
+        SWP_FRAMECHANGED = 0x0020
+        SWP_NOMOVE = 0x0002
+        SWP_NOSIZE = 0x0001
+        SWP_NOZORDER = 0x0004
+        SWP_NOACTIVATE = 0x0010
+        user32.SetWindowPos(wintypes.HWND(hwnd), None, 0, 0, 0, 0,
+                            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+    except Exception:
+        pass
+
 
 # ==================== 歌词悬浮窗 ====================
 class LyricWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("歌词悬浮窗")
-        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.WindowTransparentForInput)
+        flags = (
+            Qt.FramelessWindowHint |
+            Qt.WindowStaysOnTopHint |
+            Qt.Tool |
+            Qt.WindowTransparentForInput
+        )
+        no_shadow = getattr(Qt, 'NoDropShadowWindowHint', None)
+        if no_shadow is not None:
+            flags |= no_shadow
+        no_focus = getattr(Qt, 'WindowDoesNotAcceptFocus', None)
+        if no_focus is not None:
+            flags |= no_focus
+        self.setWindowFlags(flags)
         self.setAttribute(Qt.WA_TranslucentBackground)
-        screen = QApplication.primaryScreen().geometry()
+        self.setAttribute(Qt.WA_NoSystemBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        # 仅覆盖工作区（排除任务栏）并保留边缘缓冲，避免压住任务栏产生阴影/边缘痕迹
+        screen = overlay_work_area()
+        if screen is None:
+            screen = QApplication.primaryScreen().geometry()
         self.setGeometry(screen)
+        disable_windows_dwm_shadow(self)
         self.font = QFont("Microsoft YaHei", 28, QFont.Bold)
         self.text_color = QColor("#fffeef"); self.stroke_color = QColor("#d8a523")
         self.stroke_width = 0.5; self.angle_min = -10; self.angle_max = 10
@@ -578,8 +1007,14 @@ class LyricWindow(QMainWindow):
         self._skip_seconds = 0              # 新歌词需要跳过的秒数
         self._song_finished = False         # 是否已触发结束等待
         self._song_end_time = 0             # 歌曲结束的时间点
-        self._ext_paused_elapsed = None     # 外部暂停时的本地进度（恢复/不可靠时间轴用）      
+        self._ext_paused_elapsed = None     # 外部暂停时的本地进度（恢复/不可靠时间轴用）
+        self._last_sync_pos_ms = None       # 上一次外部同步位置（用于识别真正的 seek）
         
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # Qt 在 show() 时可能重建/改写窗口样式，这里再次刷新 DWM/原生样式
+        disable_windows_dwm_shadow(self)
 
     def init_char_shakes(self):
         self.char_shakes = [{'x': 0, 'y': 0, 'target_x': 0, 'target_y': 0} for _ in self.full_text]
@@ -652,6 +1087,7 @@ class LyricWindow(QMainWindow):
         self.char_index = 0
         self.full_text = ""
         self._ext_paused_elapsed = None
+        self._last_sync_pos_ms = None
         self.update()
 
         # 根据跳过量调整起始时间
@@ -694,13 +1130,15 @@ class LyricWindow(QMainWindow):
         while (self.current_line < len(self.lyric_timeline) and
                self.lyric_timeline[self.current_line][0] <= elapsed):
             if self.full_text and self.char_index > 0:
-                fading = FadingLine(self.full_text, self.font, self.x, self.y, self.angle,
-                    self.text_color, self.stroke_color, self.stroke_width,
-                    self.mode, self.spacing, self.shake_intensity,
-                    self.fade_speed, self.rise_speed,
-                    self.glow, self.glow_color, self.glow_size, self.glow_alpha,
+                # 同一句只入残影一次（新鲜残影仍在时跳过），保证每句最多显示两次
+                if not any(f.text == self.full_text and f.alpha > 200 for f in self.fading_lines):
+                    fading = FadingLine(self.full_text, self.font, self.x, self.y, self.angle,
+                        self.text_color, self.stroke_color, self.stroke_width,
+                        self.mode, self.spacing, self.shake_intensity,
+                        self.fade_speed, self.rise_speed,
+                        self.glow, self.glow_color, self.glow_size, self.glow_alpha,
     self.persp_transform)
-                self.fading_lines.append(fading)
+                    self.fading_lines.append(fading)
             line_text = self.lyric_timeline[self.current_line][1]
             self.full_text = line_text; self.char_index = 0
             self.init_char_shakes(); self.place_randomly()
@@ -710,13 +1148,13 @@ class LyricWindow(QMainWindow):
                 interval = next_time - current_time
                 if interval > self.max_interval:
                     char_count = len(line_text)
-                    calc_speed = max(10, int(self.max_duration / char_count)) if char_count > 0 else 50
+                    calc_speed = max(25, int(self.max_duration / char_count)) if char_count > 0 else 50
                 else:
                     interval -= self.margin_time
                     char_count = len(line_text)
-                    calc_speed = max(10, int(interval / char_count)) if char_count > 0 else 50
+                    calc_speed = max(25, int(interval / char_count)) if char_count > 0 else 50
             else:
-                calc_speed = 10
+                calc_speed = 25
             self.char_timer.start(calc_speed)
             self.shake_timer.start(self.shake_speed)
             self.current_line += 1
@@ -782,6 +1220,7 @@ class LyricWindow(QMainWindow):
 
     def stop_lyric(self):
         self._ext_paused_elapsed = None
+        self._last_sync_pos_ms = None
         self.char_timer.stop(); self.shake_timer.stop(); self.line_timer.stop()
         self.full_text = ""; self.char_index = 0
         self.lyric_timeline = []; self.current_line = 0
@@ -821,22 +1260,28 @@ class LyricWindow(QMainWindow):
         if not self.lyric_timeline:
             return
         if trusted:
-            # 定位到当前位置对应的行（仅在有可靠外部进度时重排，支持快进/快退/切歌）
+            # 定位到当前位置对应的行（快进/快退/切歌时重排）
             target = 0
             for i, (t, _txt) in enumerate(self.lyric_timeline):
                 if t <= position_ms:
                     target = i
                 else:
                     break
-            if target != self.current_line:
+            # 只有真正的 seek（与上次位置相差 >= SEEK_THRESHOLD_MS）才重排当前行，
+            # 避免轮询的轻微漂移导致同一句被反复重放（屏幕上出现超过 2 次）
+            last_pos = self._last_sync_pos_ms
+            is_seek = last_pos is None or abs(position_ms - last_pos) >= SEEK_THRESHOLD_MS
+            if is_seek and target != self.current_line:
                 self.current_line = target
                 self.full_text = self.lyric_timeline[target][1] if self.lyric_timeline else ""
                 self.char_index = len(self.full_text)
                 self.init_char_shakes()
                 self.place_randomly()
                 self.char_timer.stop()
+                self.fading_lines = []
                 if playing:
                     self.shake_timer.start(self.shake_speed)
+            self._last_sync_pos_ms = position_ms
         self.update()
 
     def paintEvent(self, event):
@@ -854,12 +1299,19 @@ class LyricWindow(QMainWindow):
             shadow_c = QColor(self.stroke_color); text_c = QColor(self.text_color)
         else:
             stroke_c = QColor(self.stroke_color); fill_c = QColor(self.text_color)
-        cursor = 0
+        cursor_x = 0
+        cursor_y = 0
+        line_step = th + 8
         for i, ch in enumerate(draw_text):
+            if ch == '\n':
+                cursor_x = 0
+                cursor_y += line_step
+                continue
             sx = self.char_shakes[i]['x'] if i < len(self.char_shakes) else 0
             sy = self.char_shakes[i]['y'] if i < len(self.char_shakes) else 0
             cw = fm.horizontalAdvance(ch)
-            ox = cursor * math.cos(angle_rad); oy = cursor * math.sin(angle_rad)
+            ox = cursor_x * math.cos(angle_rad) - cursor_y * math.sin(angle_rad)
+            oy = cursor_x * math.sin(angle_rad) + cursor_y * math.cos(angle_rad)
             if self.glow:
                 glow_c = QColor(self.glow_color); gs = self.glow_size
                 gc = QColor(glow_c); gc.setAlpha(self.glow_alpha)
@@ -883,7 +1335,7 @@ class LyricWindow(QMainWindow):
                 pen = QPen(stroke_c, self.stroke_width * 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
                 painter.setPen(pen); painter.setBrush(fill_c)
                 painter.drawPath(path)
-            cursor += cw + self.spacing
+            cursor_x += cw + self.spacing
         painter.restore()
 
     def keyPressEvent(self, event):
@@ -1069,53 +1521,116 @@ class ControlPanel(QWidget):
     def on_smtc_sync_changed(self, state):
         is_checked = state == Qt.Checked
         if is_checked:
-            # SMTC 自动同步取代“自动切换歌曲”
+            # 自动同步（网易云 elog / SMTC）取代“自动切换歌曲”
             self.auto_switch_check.blockSignals(True)
             self.auto_switch_check.setChecked(False)
             self.auto_switch_check.blockSignals(False)
             self.lyric_window.auto_switch_enabled = False
-            if self.smtc_monitor is None:
-                self.smtc_monitor = SmtcMonitor(self)
-                self.smtc_monitor.song_changed.connect(self.on_smtc_song_changed)
-                self.smtc_monitor.state_updated.connect(self.on_smtc_state_updated)
-                self.smtc_monitor.start()
-            self.status.setText("状态：SMTC 自动同步已开启，正在监听媒体播放...")
+            if self.media_worker is None:
+                self.media_worker = MediaSessionWorker(self)
+                self.media_worker.song_changed.connect(self.on_smtc_song_changed)
+                self.media_worker.state_updated.connect(self.on_smtc_state_updated)
+                self.media_worker.start()
+            self.status.setText("状态：自动同步已开启，正在监听媒体播放...")
         else:
-            if self.smtc_monitor is not None:
-                self.smtc_monitor.stop()
-                self.smtc_monitor = None
-            self.status.setText("状态：SMTC 自动同步已关闭")
+            if self.media_worker is not None:
+                self.media_worker.stop()
+                self.media_worker = None
+            self.status.setText("状态：自动同步已关闭")
 
     def on_smtc_song_changed(self, media):
+        self.last_media = media
         title = (media or {}).get("title", "")
         if not title:
             return
-        self.status.setText(f"状态：SMTC 检测到「{title}」...")
-        QApplication.processEvents()
-        self.text_input.clear()
-        self.lyric_window.stop_lyric()
-        source = self.source_combo.currentText()
-        trans_only = self.trans_check.isChecked()
-        self.status.setText(f"状态：从{source}搜索「{title}」...")
-        QApplication.processEvents()
-        lyric, duration = LyricSearchEngine.search(title, media.get("artist", ""), source, trans_only)
-        if lyric:
-            self.text_input.setPlainText(lyric)
-            self.lyric_window.song_duration = media.get("duration_ms") or duration
-            self.start(ignore_delay=True)
-            self.lyric_window.sync_position(
-                media.get("position_ms", 0), media.get("playing", True),
-                media.get("duration_ms", 0), media.get("timeline_ok", True))
-            self.status.setText(f"状态：已获取并同步「{title}」")
-        else:
-            self.status.setText(f"状态：未找到「{title}」的歌词")
+        self.current_track_key = MediaSessionWorker._make_key(media)
+        self.retry_count = 0
+        self.pause_lyrics_until_fetch("检测到切歌，获取歌词中...")
+        self.begin_lyric_fetch(media)
 
     def on_smtc_state_updated(self, media):
         if media is None:
             return
+        self.last_media = media
+        # 持续外部位置同步：暂停冻结当前歌词 / 恢复继续 / 拖动进度条则跳转到对应行
         self.lyric_window.sync_position(
             media.get("position_ms", 0), media.get("playing", True),
             media.get("duration_ms", 0), media.get("timeline_ok", True))
+
+    @staticmethod
+    def make_track_key(media):
+        return MediaSessionWorker._make_key(media)
+
+    def pause_lyrics_until_fetch(self, reason):
+        """暂停显示歌词但保持媒体监听（切歌/无歌词/失败时调用）。"""
+        self.loaded_track_key = None
+        self.text_input.clear()
+        self.lyric_window.stop_lyric()
+        self.status.setText(f"状态：{reason}")
+
+    def begin_lyric_fetch(self, media):
+        ctx = {
+            "key": self.current_track_key,
+            "song_id": media.get("song_id", 0),
+            "title": media.get("title", ""),
+            "artist": media.get("artist", ""),
+            "source": self.source_combo.currentText(),
+            "mode": self.lyric_mode_combo.currentData() if hasattr(self, 'lyric_mode_combo') else LRC_MODE_ORIGINAL,
+            "started_at": time.time(),
+        }
+        if self.fetch_worker is not None:
+            self.fetch_worker = None
+        self.fetch_worker = LyricFetchWorker(ctx, self)
+        self.fetch_worker.finished_ok.connect(self.on_lyric_fetch_ok)
+        self.fetch_worker.finished_fail.connect(self.on_lyric_fetch_fail)
+        self.fetch_worker.start()
+
+    def on_lyric_fetch_ok(self, result):
+        ctx = result.get("context") or {}
+        if ctx.get("key") != self.current_track_key:
+            return  # 过期结果（已切歌）
+        self.retry_count = 0
+        self.loaded_track_key = ctx.get("key")
+        text = result.get("text") or ""
+        if not text:
+            self.on_lyric_fetch_fail(result)
+            return
+        self.text_input.setPlainText(text)
+        self.lyric_window.song_duration = result.get("duration") or 0
+        self.start(ignore_delay=True)
+        media = self.last_media or {}
+        self.lyric_window.sync_position(
+            media.get("position_ms", 0), media.get("playing", True),
+            media.get("duration_ms", 0) or result.get("duration") or 0,
+            media.get("timeline_ok", True))
+        src = result.get("lyric_source", "")
+        src_txt = f"（{src}）" if src else ""
+        self.status.setText(f"状态：已获取「{ctx.get('title')}」{src_txt}")
+
+    def on_lyric_fetch_fail(self, result):
+        ctx = result.get("context") or {}
+        if ctx.get("key") != self.current_track_key:
+            return
+        reason = result.get("error") or "未找到歌词"
+        self.pause_lyrics_until_fetch(reason)
+        if self.retry_count < 5:
+            self.retry_count += 1
+            delay = [2, 5, 10, 20, 30][self.retry_count - 1]
+            self.status.setText(f"状态：{reason}，{delay}s 后重试({self.retry_count}/5)")
+            QTimer.singleShot(delay * 1000, lambda: self.retry_fetch(ctx))
+        else:
+            self.status.setText(f"状态：{reason}，已停止重试")
+
+    def retry_fetch(self, ctx):
+        if ctx.get("key") != self.current_track_key:
+            return
+        self.pause_lyrics_until_fetch("重试获取歌词中...")
+        if self.fetch_worker is not None:
+            self.fetch_worker = None
+        self.fetch_worker = LyricFetchWorker(ctx, self)
+        self.fetch_worker.finished_ok.connect(self.on_lyric_fetch_ok)
+        self.fetch_worker.finished_fail.connect(self.on_lyric_fetch_fail)
+        self.fetch_worker.start()
     def debug_info(self):
         w = self.lyric_window
         info = f"""
@@ -1149,7 +1664,12 @@ class ControlPanel(QWidget):
         settings = all_data['settings']
         self.lyric_window = LyricWindow(); self.lyric_window.show()
         self.lyric_window.auto_switch_callback = self.on_auto_switch
-        self.smtc_monitor = None
+        self.media_worker = None
+        self.current_track_key = None
+        self.loaded_track_key = None
+        self.fetch_worker = None
+        self.retry_count = 0
+        self.last_media = None
         outer_layout = QVBoxLayout(self); outer_layout.setContentsMargins(0, 0, 0, 0)
         outer_layout.setSpacing(0)
         scroll = QScrollArea(); scroll.setWidgetResizable(True)
@@ -1201,6 +1721,16 @@ class ControlPanel(QWidget):
         source_layout.addWidget(self.source_combo)
         source_layout.addStretch()
         media_layout.addLayout(source_layout)
+        lyric_mode_layout = QHBoxLayout()
+        lyric_mode_layout.addWidget(QLabel("歌词模式："))
+        self.lyric_mode_combo = QComboBox()
+        self.lyric_mode_combo.addItem("原文", LRC_MODE_ORIGINAL)
+        self.lyric_mode_combo.addItem("翻译", LRC_MODE_TRANSLATION)
+        self.lyric_mode_combo.addItem("双语", LRC_MODE_BILINGUAL)
+        self.lyric_mode_combo.addItem("有翻译则翻译", LRC_MODE_TRANSLATION_IF_AVAILABLE)
+        lyric_mode_layout.addWidget(self.lyric_mode_combo)
+        lyric_mode_layout.addStretch()
+        media_layout.addLayout(lyric_mode_layout)
         media_layout.addWidget(QLabel("歌词（粘贴LRC格式）："))
         self.text_input = QTextEdit(); self.text_input.setMinimumHeight(120)
         media_layout.addWidget(self.text_input)
@@ -1225,7 +1755,7 @@ class ControlPanel(QWidget):
         options_row.addStretch()
         play_layout.addLayout(options_row)
         opts2 = QHBoxLayout()
-        self.smtc_sync_check = QCheckBox("SMTC 自动同步")
+        self.smtc_sync_check = QCheckBox("自动同步（SMTC/网易云）")
         self.smtc_sync_check.setEnabled(SMTC_AVAILABLE)
         if not SMTC_AVAILABLE:
             self.smtc_sync_check.setToolTip("需要安装 winrt-Windows.Media.Control 才能使用 SMTC")
@@ -1470,7 +2000,7 @@ class ControlPanel(QWidget):
 
         scroll.setWidget(content); outer_layout.addWidget(scroll)
 
-        screen = QApplication.primaryScreen().geometry()
+        screen = QApplication.primaryScreen().availableGeometry()
         screen_h = screen.height()
         self.setFixedSize(560, 720) if screen_h <= 1080 else self.setFixedSize(580, 920)
 
@@ -1493,6 +2023,8 @@ class ControlPanel(QWidget):
                 self.trans_check.setChecked(settings.get('trans_only', False))
                 idx = self.mode_combo.findData(settings.get('mode', 'chinese'))
                 if idx >= 0: self.mode_combo.setCurrentIndex(idx)
+                idx = self.lyric_mode_combo.findData(settings.get('lyric_mode', LRC_MODE_ORIGINAL))
+                if idx >= 0: self.lyric_mode_combo.setCurrentIndex(idx)
                 self.font_combo.setCurrentFont(QFont(settings.get('font_family', 'Microsoft YaHei')))
                 self.font_size.setValue(settings.get('font_size', 28))
                 self.stroke_spin.setValue(settings.get('stroke_width', 0.5))
@@ -1576,7 +2108,7 @@ class ControlPanel(QWidget):
 
     def apply_zoom(self):
         scale = self.zoom_slider.value() / 100.0
-        screen = QApplication.primaryScreen().geometry()
+        screen = QApplication.primaryScreen().availableGeometry()
         base_w = 560 if screen.height() <= 1080 else 580
         base_h = 720 if screen.height() <= 1080 else 920
         self.setFixedSize(int(base_w * scale), int(base_h * scale))
@@ -1664,16 +2196,16 @@ class ControlPanel(QWidget):
 
     def stop(self): self.lyric_window.stop_lyric(); self.status.setText("状态：已停止")
     def closeEvent(self, event):
-        if self.smtc_monitor is not None:
-            self.smtc_monitor.stop()
-            self.smtc_monitor = None
+        if self.media_worker is not None:
+            self.media_worker.stop()
+            self.media_worker = None
         save_all_config(self, self.presets, self.players)
         self.lyric_window.close(); event.accept()
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
     panel = ControlPanel()
-    screen = app.primaryScreen().geometry()
+    screen = app.primaryScreen().availableGeometry()
     x = (screen.width() - panel.width()) // 2
     y = max(0, (screen.height() - panel.height()) // 2)
     panel.move(x, y); panel.show()

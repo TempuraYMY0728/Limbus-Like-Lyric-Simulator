@@ -89,9 +89,10 @@ class FadingLine:
 class TestWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.NoDropShadowWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
-        screen = QApplication.primaryScreen().geometry()
+        # 仅覆盖工作区（排除任务栏），避免透明窗口压住任务栏产生阴影/边缘痕迹
+        screen = QApplication.primaryScreen().availableGeometry()
         self.setGeometry(screen)
         self.screen_w = screen.width()
         self.screen_h = screen.height()

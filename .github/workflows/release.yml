@@ -1,0 +1,57 @@
+name: Build Release Binaries
+
+# 当推送 vX.Y.Z 形式的版本号 tag 时触发（例如 v1.0.0）
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.artifact }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: windows
+            pyinstaller_args: --onefile --windowed --collect-all winrt
+          - os: ubuntu-latest
+            artifact: linux
+            pyinstaller_args: --onefile
+          - os: macos-latest
+            artifact: macos
+            pyinstaller_args: --onefile
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies (Windows)
+        if: runner.os == 'Windows'
+        run: pip install -r requirements.txt pyinstaller
+
+      - name: Install dependencies (Linux/macOS)
+        if: runner.os != 'Windows'
+        # winrt / pywin32 仅支持 Windows，其余平台安装可用的跨平台依赖
+        run: pip install PyQt5 requests psutil pyinstaller
+
+      - name: Build standalone binary
+        run: pyinstaller --noconfirm --clean --name LimbusLyricSimulator ${{ matrix.pyinstaller_args }} testauto.py
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LimbusLyricSimulator-${{ matrix.artifact }}
+          path: dist/*
+
+      - name: Attach binaries to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*

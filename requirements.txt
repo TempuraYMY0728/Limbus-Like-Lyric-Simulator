@@ -1,0 +1,8 @@
+PyQt5
+requests
+psutil
+pywin32
+winrt-Windows.Media.Control
+winrt-Windows.Foundation
+netease-cloudmusic-detector
+pyinstaller
